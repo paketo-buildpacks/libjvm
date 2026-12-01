@@ -30,6 +30,21 @@ import (
 
 var ClassExtensions = []string{".class", ".classdata", ".clj", ".groovy", ".kts"}
 
+// JarExtensions holds the extensions of a Java archive. Both spellings are listed because the
+// java command expands a lib/* classpath entry to every file ending in either of them.
+var JarExtensions = []string{".jar", ".JAR"}
+
+// IsJar reports whether the given file is a Java archive by name.
+func IsJar(name string) bool {
+	for _, extension := range JarExtensions {
+		if strings.HasSuffix(name, extension) {
+			return true
+		}
+	}
+
+	return false
+}
+
 func Classes(path string) (int, error) {
 	file := filepath.Join(path, "lib", "modules")
 	if _, err := os.Stat(file); err != nil && !os.IsNotExist(err) {
@@ -56,7 +71,7 @@ func JarClasses(path string) (int, error) {
 			}
 		}
 
-		if !strings.HasSuffix(path, ".jar") || info.IsDir() {
+		if !IsJar(path) || info.IsDir() {
 			return nil
 		}
 
@@ -78,7 +93,7 @@ func JarClasses(path string) (int, error) {
 		defer z.Close()
 
 		for _, f := range z.File {
-			if strings.HasSuffix(f.FileInfo().Name(), ".jar") {
+			if IsJar(f.FileInfo().Name()) {
 				c, err := nestedJarContents(f)
 				if err != nil {
 					return fmt.Errorf("unable to counted nested jar%w\n", err)

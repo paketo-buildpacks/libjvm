@@ -17,10 +17,14 @@
 package helper
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"io/ioutil"
 	"os"
+	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -42,6 +46,15 @@ const (
 	MaxJVMSize               = 64 * calc.Tebi
 	UnsetTotalMemory         = int64(9_223_372_036_854_771_712)
 )
+
+// classpathOptions are the JVM options that place libraries on the classpath of an
+// application, see https://docs.oracle.com/en/java/javase/17/docs/specs/man/java.html. They are
+// matched case insensitively, which is more forgiving than the java command itself.
+var classpathOptions = map[string]bool{
+	"-cp":          true,
+	"-classpath":   true,
+	"--class-path": true,
+}
 
 type MemoryCalculator struct {
 	Logger            bard.Logger
@@ -102,7 +115,7 @@ func (m MemoryCalculator) Execute() (map[string]string, error) {
 			}
 		}
 
-		agentClassCount, err := m.CountAgentClasses(opts)
+		agentClassCount, agentPaths, err := m.countAgentClasses(opts)
 		if err != nil {
 			return nil, err
 		}
@@ -122,13 +135,21 @@ func (m MemoryCalculator) Execute() (map[string]string, error) {
 		}
 
 		appClassCount, err := count.Classes(appPath)
-
-		totalClasses := float64(jvmClassCount+appClassCount+agentClassCount+staticAdjustment) * (float64(adjustmentFactor) / 100.0)
-
 		if err != nil {
 			return nil, fmt.Errorf("unable to determine class count\n%w", err)
 		}
-		m.Logger.Debugf("Memory Calculation: (%d%% * (%d + %d + %d + %d)) * %0.2f", adjustmentFactor, jvmClassCount, appClassCount, agentClassCount, staticAdjustment, ClassLoadFactor)
+
+		// the application path and the agent JARs are counted elsewhere, and $JAVA_OPTS is only
+		// folded into $JAVA_TOOL_OPTIONS by the java-opts helper, which an image is free not to
+		// contribute, so look at both of them
+		classpathClassCount, err := m.CountClasspathClasses(append([]string{appPath}, agentPaths...), opts, os.Getenv("JAVA_OPTS"))
+		if err != nil {
+			return nil, err
+		}
+
+		totalClasses := float64(jvmClassCount+appClassCount+agentClassCount+classpathClassCount+staticAdjustment) * (float64(adjustmentFactor) / 100.0)
+
+		m.Logger.Debugf("Memory Calculation: (%d%% * (%d + %d + %d + %d + %d)) * %0.2f", adjustmentFactor, jvmClassCount, appClassCount, agentClassCount, classpathClassCount, staticAdjustment, ClassLoadFactor)
 		c.LoadedClassCount = int(totalClasses * ClassLoadFactor)
 	}
 
@@ -232,25 +253,328 @@ func parseMemInfo(s string) (int64, error) {
 	return num * unit, nil
 }
 
-func (m MemoryCalculator) CountAgentClasses(opts string) (int, error) {
-	var agentClassCount, skippedAgents int
-	if p, err := shellwords.Parse(opts); err != nil {
-		return 0, fmt.Errorf("unable to parse $JAVA_TOOL_OPTIONS\n%w", err)
-	} else {
-		var agentPaths []string
-		for _, s := range p {
-			if strings.HasPrefix(s, "-javaagent:") {
-				agentPaths = append(agentPaths, strings.Split(s, ":")[1])
-			}
+// agentPaths returns the JARs referenced by the -javaagent options of the given JVM options.
+func agentPaths(opts string) ([]string, error) {
+	p, err := shellwords.Parse(opts)
+	if err != nil {
+		return nil, fmt.Errorf("unable to parse $JAVA_TOOL_OPTIONS\n%w", err)
+	}
+
+	var paths []string
+	for _, s := range p {
+		if strings.HasPrefix(s, "-javaagent:") {
+			paths = append(paths, strings.Split(s, ":")[1])
 		}
-		if len(agentPaths) > 0 {
-			agentClassCount, skippedAgents, err = count.JarClassesFrom(agentPaths...)
-			if err != nil {
-				return 0, fmt.Errorf("error counting agent jar classes \n%w", err)
-			} else if skippedAgents > 0 {
-				m.Logger.Infof(`WARNING: could not count classes from all agent jars (skipped %d), class count and metaspace may not be sized correctly`, skippedAgents)
+	}
+
+	return paths, nil
+}
+
+// CountAgentClasses counts the classes of the JARs referenced by -javaagent options.
+func (m MemoryCalculator) CountAgentClasses(opts string) (int, error) {
+	classes, _, err := m.countAgentClasses(opts)
+	return classes, err
+}
+
+// countAgentClasses additionally reports those JARs themselves, so that they are not counted twice
+// when one of them is also named on the classpath.
+func (m MemoryCalculator) countAgentClasses(opts string) (int, []string, error) {
+	paths, err := agentPaths(opts)
+	if err != nil {
+		return 0, nil, err
+	}
+
+	if len(paths) == 0 {
+		return 0, nil, nil
+	}
+
+	agentClassCount, skippedAgents, err := count.JarClassesFrom(paths...)
+	if err != nil {
+		return 0, nil, fmt.Errorf("error counting agent jar classes \n%w", err)
+	} else if skippedAgents > 0 {
+		m.Logger.Infof(`WARNING: could not count classes from all agent jars (skipped %d), class count and metaspace may not be sized correctly`, skippedAgents)
+	}
+
+	return agentClassCount, paths, nil
+}
+
+// CountClasspathClasses counts the classes of the libraries that are placed on the classpath of
+// the application, see ClasspathEntries. A classpath entry that cannot be read is reported and
+// skipped rather than failed, as a classpath routinely references optional or generated locations
+// which are missing at launch.
+func (m MemoryCalculator) CountClasspathClasses(counted []string, jvmOptions ...string) (int, error) {
+	entries, err := ClasspathEntries(counted, jvmOptions...)
+	if err != nil {
+		return 0, err
+	}
+
+	if len(entries) == 0 {
+		return 0, nil
+	}
+
+	m.Logger.Debugf("Counting Classes from Classpath: %s", strings.Join(entries, " "))
+
+	var classpathClassCount int
+	for _, entry := range entries {
+		c, err := count.JarClasses(entry)
+		switch {
+		case err == nil:
+			classpathClassCount += c
+		case errors.Is(err, fs.ErrNotExist):
+			m.Logger.Debugf("Skipping Classpath Entry: %s does not exist", entry)
+		default:
+			m.Logger.Infof(`WARNING: unable to count classes of classpath entry %s, class count and metaspace may not be sized correctly: %s`, entry, err)
+		}
+	}
+
+	return classpathClassCount, nil
+}
+
+// ClasspathEntries returns the locations from which the JVM loads classes over and above the
+// application itself. Entries are collected from $CLASSPATH, from $SECURITY_PROVIDERS_CLASSPATH,
+// which the security-providers-classpath-9 helper contributes alongside $CLASSPATH, and from the
+// value of every classpath option, one of -cp, -classpath or --class-path, found in the given JVM
+// options.
+//
+// The returned entries are absolute with their symbolic links resolved, wildcard entries such as
+// lib/* are expanded to the JARs they match, and duplicates are removed. The locations in counted
+// are dropped, together with everything at or below them and everything which would make them be
+// walked twice: counted holds the application path, which the caller walks in full, as well as the
+// JARs behind -javaagent, which the caller counts separately.
+func ClasspathEntries(counted []string, jvmOptions ...string) ([]string, error) {
+	var entries []string
+
+	for _, name := range []string{"CLASSPATH", "SECURITY_PROVIDERS_CLASSPATH"} {
+		if s, ok := os.LookupEnv(name); ok {
+			entries = append(entries, filepath.SplitList(s)...)
+		}
+	}
+
+	for _, options := range jvmOptions {
+		if strings.TrimSpace(options) == "" {
+			continue
+		}
+
+		p, err := shellwords.Parse(options)
+		if err != nil {
+			return nil, fmt.Errorf("unable to parse JVM options %s\n%w", options, err)
+		}
+
+		for i, s := range p {
+			option, value, inline := strings.Cut(s, "=")
+			if !classpathOptions[strings.ToLower(option)] {
+				continue
+			}
+
+			if !inline {
+				if i+1 >= len(p) {
+					continue
+				}
+				value = p[i+1]
+			}
+
+			entries = append(entries, filepath.SplitList(value)...)
+		}
+	}
+
+	return normalizeClasspathEntries(entries, counted)
+}
+
+// normalizeClasspathEntries turns the raw classpath entries into the distinct locations they refer
+// to: they are made absolute, their symbolic links are resolved, wildcard entries are expanded to
+// the JARs they match and the locations counted already are filtered out.
+func normalizeClasspathEntries(entries []string, counted []string) ([]string, error) {
+	counted, err := normalizeLocations(counted...)
+	if err != nil {
+		return nil, err
+	}
+
+	var (
+		locations []string
+		seen      = map[string]bool{}
+	)
+
+	add := func(entry string) error {
+		paths, err := normalizeLocations(entry)
+		if err != nil {
+			return err
+		}
+
+		for _, path := range paths {
+			// an entry which stays a wildcard did not match any JAR, and there is nothing to count
+			if filepath.Base(path) == "*" || seen[path] {
+				continue
+			}
+
+			seen[path] = true
+			locations = append(locations, path)
+		}
+
+		return nil
+	}
+
+	for _, entry := range entries {
+		if entry == "" {
+			continue
+		}
+
+		paths, err := normalizeLocations(entry)
+		if err != nil {
+			return nil, err
+		}
+
+		for _, path := range paths {
+			if filepath.Base(path) != "*" {
+				if err := add(path); err != nil {
+					return nil, err
+				}
+
+				continue
+			}
+
+			// a lone asterisk places every JAR of the directory on the classpath, in either case of
+			// the extension, exactly as the java command expands it
+			directory := filepath.Dir(path)
+			for _, extension := range count.JarExtensions {
+				jars, err := filepath.Glob(filepath.Join(directory, "*"+extension))
+				if err != nil {
+					return nil, fmt.Errorf("unable to expand classpath entry %s\n%w", path, err)
+				}
+
+				for _, jar := range jars {
+					if err := add(jar); err != nil {
+						return nil, err
+					}
+				}
 			}
 		}
 	}
-	return agentClassCount, nil
+
+	return filterCountedLocations(locations, counted), nil
+}
+
+// normalizeLocations makes every location absolute and follows its symbolic links, so that one
+// location spelled in different ways is recognized as one location. A location which cannot be
+// resolved, e.g. because it is not there, is kept as it is.
+func normalizeLocations(locations ...string) ([]string, error) {
+	normalized := make([]string, 0, len(locations))
+
+	for _, location := range locations {
+		path, err := filepath.Abs(location)
+		if err != nil {
+			return nil, fmt.Errorf("unable to resolve location %s\n%w", location, err)
+		}
+
+		if resolved, err := filepath.EvalSymlinks(path); err == nil {
+			path = resolved
+		}
+
+		normalized = append(normalized, filepath.Clean(path))
+	}
+
+	return normalized, nil
+}
+
+// filterCountedLocations keeps the locations which still hold classes nobody has counted: those at
+// or below a counted location are counted already, and so is a location which contains one, since
+// walking it would cover the counted location a second time. Locations which are walked in full,
+// i.e. the counted directories and the kept directories, also swallow the locations below them.
+// Locations are visited from the outermost inwards, which keeps the outcome independent of the
+// order of the classpath entries.
+func filterCountedLocations(locations []string, counted []string) []string {
+	sort.Slice(locations, func(i, j int) bool {
+		di, dj := pathDepth(locations[i]), pathDepth(locations[j])
+		if di != dj {
+			return di < dj
+		}
+
+		return locations[i] < locations[j]
+	})
+
+	countedSet := map[string]bool{}
+	var countedDirectories []string
+	for _, location := range counted {
+		countedSet[location] = true
+		if isDirectory(location) {
+			countedDirectories = append(countedDirectories, location)
+		}
+	}
+
+	var (
+		kept   []string
+		walked = append([]string{}, countedDirectories...) // counted and kept directories alike
+	)
+
+	for _, location := range locations {
+		// an agent JAR, or the application directory itself, is counted already
+		if countedSet[location] {
+			continue
+		}
+
+		// walking a location which contains a counted directory, the application above all, would
+		// count it a second time
+		if containsAny(location, countedDirectories) {
+			continue
+		}
+
+		// everything below a directory which is walked in full is counted by that walk
+		if containedBy(location, walked) {
+			continue
+		}
+
+		kept = append(kept, location)
+
+		if isDirectory(location) {
+			walked = append(walked, location)
+		}
+	}
+
+	return kept
+}
+
+// isDirectory reports whether the location exists and is a directory, i.e. whether it is walked in
+// full rather than counted as the single JAR it is.
+func isDirectory(location string) bool {
+	info, err := os.Stat(location)
+	return err == nil && info.IsDir()
+}
+
+// containedBy reports whether any of containers is location itself or holds it.
+func containedBy(location string, containers []string) bool {
+	for _, container := range containers {
+		if contains(container, location) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// containsAny reports whether location holds any of the containers, i.e. whether walking location
+// would walk one of them a second time.
+func containsAny(location string, containers []string) bool {
+	for _, container := range containers {
+		if contains(location, container) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// contains reports whether container is path itself, or an ancestor of it.
+func contains(container string, path string) bool {
+	return container == path || strings.HasPrefix(path, withTrailingSeparator(container))
+}
+
+func withTrailingSeparator(path string) string {
+	if strings.HasSuffix(path, string(filepath.Separator)) {
+		return path
+	}
+
+	return path + string(filepath.Separator)
+}
+
+func pathDepth(path string) int {
+	return strings.Count(path, string(filepath.Separator))
 }

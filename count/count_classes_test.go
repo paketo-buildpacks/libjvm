@@ -58,6 +58,14 @@ func testCountClasses(t *testing.T, context spec.G, it spec.S) {
 		Expect(count.JarClasses("testdata/stub-dependency.jar")).To(Equal(2))
 	})
 
+	it("counts files in an archive with an upper case extension", func() {
+		b, err := os.ReadFile("testdata/stub-dependency.jar")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(os.WriteFile(filepath.Join(path, "DELTA.JAR"), b, 0755)).To(Succeed())
+
+		Expect(count.JarClasses(path)).To(Equal(2))
+	})
+
 	it("counts files with nested archives 1 level down", func() {
 		Expect(count.Classes("testdata/nested")).To(Equal(4))
 	})
