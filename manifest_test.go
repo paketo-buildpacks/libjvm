@@ -90,6 +90,31 @@ Main-Class: org.springframework.boot.loader.JarLauncher
 		Expect(k).To(Equal("org.springframework.samples.petclinic.PetClinicApplication"))
 	})
 
+	it("does not treat ${...} in a header value as a property reference", func() {
+		Expect(os.MkdirAll(filepath.Join(path, "META-INF"), 0755)).To(Succeed())
+		Expect(ioutil.WriteFile(filepath.Join(path, "META-INF", "MANIFEST.MF"), []byte(`Manifest-Version: 1.0
+Main-Class: org.example.Main
+Implementation-Version: ${project.version}
+Implementation-Title: ${Main-Class}
+Bundle-Description: costs ${100
+`), 0644)).To(Succeed())
+
+		m, err := libjvm.NewManifest(path)
+		Expect(err).NotTo(HaveOccurred())
+
+		v, ok := m.Get("Implementation-Version")
+		Expect(ok).To(BeTrue())
+		Expect(v).To(Equal("${project.version}"))
+
+		v, ok = m.Get("Implementation-Title")
+		Expect(ok).To(BeTrue())
+		Expect(v).To(Equal("${Main-Class}"))
+
+		v, ok = m.Get("Bundle-Description")
+		Expect(ok).To(BeTrue())
+		Expect(v).To(Equal("costs ${100"))
+	})
+
 }
 
 func testNewManifestFromJAR(t *testing.T, context spec.G, it spec.S) {
@@ -132,6 +157,25 @@ func testNewManifestFromJAR(t *testing.T, context spec.G, it spec.S) {
 		m, err := libjvm.NewManifestFromJAR(filePath)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(m.Len()).To(Equal(0))
+	})
+
+	it("does not fail on a dependency JAR whose MANIFEST has an unbalanced ${", func() {
+		fullPath := filepath.Join(path, "dep.jar")
+		archive, err := os.Create(fullPath)
+		Expect(err).NotTo(HaveOccurred())
+		zipWriter := zip.NewWriter(archive)
+		manifestWriter, err := zipWriter.Create("META-INF/MANIFEST.MF")
+		Expect(err).NotTo(HaveOccurred())
+		_, err = manifestWriter.Write([]byte("Main-Class: org.example.Main\nBundle-Description: costs ${100\n"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(zipWriter.Close()).To(Succeed())
+		Expect(archive.Close()).To(Succeed())
+
+		m, err := libjvm.NewManifestFromJAR(fullPath)
+		Expect(err).NotTo(HaveOccurred())
+		v, ok := m.Get("Bundle-Description")
+		Expect(ok).To(BeTrue())
+		Expect(v).To(Equal("costs ${100"))
 	})
 
 	it("returns a filled manifest if the JAR file contains a MANIFEST", func() {

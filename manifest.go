@@ -88,7 +88,13 @@ func loadManifest(reader io.Reader, source string) (*properties.Properties, erro
 	manifestBytes = bytes.ReplaceAll(manifestBytes, []byte("\n "), []byte{})
 
 	// parse the MANIFEST
-	manifest, err := properties.Load(manifestBytes, properties.UTF8)
+	//
+	// Expansion is disabled because a JAR manifest has no property-reference
+	// syntax. Leaving it on makes "${" in a header value either expand to
+	// something else or fail the whole read with "malformed expression".
+	loader := properties.Loader{Encoding: properties.UTF8, DisableExpansion: true}
+
+	manifest, err := loader.LoadBytes(manifestBytes)
 	if err != nil {
 		return nil, fmt.Errorf("unable to parse properties in MANIFEST.MF in %s\n%w", source, err)
 	}
